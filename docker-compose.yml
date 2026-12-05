@@ -1,0 +1,78 @@
+# PlatformZero - step 1: edge, users service, Postgres, tracing
+
+services:
+  traefik:
+    image: traefik:v3
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.le.acme.email=${ACME_EMAIL}
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.le.acme.httpchallenge.entrypoint=web
+      - --tracing.otlp=true
+      - --tracing.otlp.grpc.endpoint=jaeger:4317
+      - --tracing.otlp.grpc.insecure=true
+      - --accesslog=true
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - letsencrypt:/letsencrypt
+      - ./traefik/users.htpasswd:/etc/traefik/users.htpasswd:ro
+    restart: unless-stopped
+
+  users:
+    build: ./services/users
+    environment:
+      DATABASE_URL: postgresql://pz:${POSTGRES_PASSWORD}@postgres:5432/pz
+      OTEL_SERVICE_NAME: users
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      OTEL_TRACES_EXPORTER: otlp
+      OTEL_METRICS_EXPORTER: none
+      OTEL_LOGS_EXPORTER: none
+    depends_on:
+      postgres:
+        condition: service_healthy
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.users.rule=Host(`${DOMAIN}`) && PathPrefix(`/api/users`)
+      - traefik.http.routers.users.entrypoints=websecure
+      - traefik.http.routers.users.tls.certresolver=le
+      - traefik.http.services.users.loadbalancer.server.port=8000
+    restart: unless-stopped
+
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: pz
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: pz
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pz -d pz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/jaeger:latest
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.jaeger.rule=Host(`jaeger.${DOMAIN}`)
+      - traefik.http.routers.jaeger.entrypoints=websecure
+      - traefik.http.routers.jaeger.tls.certresolver=le
+      - traefik.http.routers.jaeger.middlewares=jaeger-auth
+      - traefik.http.middlewares.jaeger-auth.basicauth.usersfile=/etc/traefik/users.htpasswd
+      - traefik.http.services.jaeger.loadbalancer.server.port=16686
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  letsencrypt:
